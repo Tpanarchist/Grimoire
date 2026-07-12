@@ -1,0 +1,6 @@
+{
+  "schema_version": "grimoire.workbench.case.v0",
+  "source": "receipt <- do messenger.send(message)",
+  "scenario": "failed",
+  "stop_after": null
+}

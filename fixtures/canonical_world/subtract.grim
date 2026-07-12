@@ -1,0 +1,1 @@
+player.health <- player.health.subtract(10)
