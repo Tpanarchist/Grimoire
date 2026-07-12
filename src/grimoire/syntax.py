@@ -58,6 +58,7 @@ class _NameNode:
 @dataclass(frozen=True, slots=True)
 class _IntegerNode:
     value: int
+    text: str
     start: int
     end: int
 
@@ -134,8 +135,10 @@ def _build_parser() -> pp.ParserElement:
 
     def make_integer(_source: str, _location: int, tokens: pp.ParseResults) -> _IntegerNode:
         start, values, end = _located_parts(tokens)
+        text = cast(str, values[0])
         return _IntegerNode(
-            value=_decimal_value(cast(str, values[0])),
+            value=_decimal_value(text),
+            text=text,
             start=start,
             end=end,
         )
@@ -227,6 +230,7 @@ def _name_syntax(node: _NameNode, document: SourceDocument) -> NameSyntax:
 def _integer_syntax(node: _IntegerNode, document: SourceDocument) -> IntegerSyntax:
     return IntegerSyntax(
         value=node.value,
+        text=node.text,
         span=_source_span(document, node.start, node.end),
     )
 

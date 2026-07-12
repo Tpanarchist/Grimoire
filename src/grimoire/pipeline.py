@@ -1,34 +1,64 @@
-"""The single branched execution pipeline used by every V0 input route."""
+"""Branched, source-first semantic transitions for the V0 workbench."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+import json
+from dataclasses import dataclass, fields, is_dataclass
+from enum import Enum
 from typing import cast
 
 from grimoire.model import (
     ActionProposal,
+    ActionReport,
     ActionSucceeded,
     Admitted,
     AppraisalJudgment,
-    ContractCheck,
-    ExecutionOutcome,
-    ExpressionResult,
+    CommitmentCommitted,
+    CommitmentDisposition,
+    CommitmentNotApplicable,
+    CommitmentWithheld,
     Invalid,
-    LocalChange,
+    ObligationJudgment,
+    OperationalFailure,
+    PartialCompletion,
     PipelineArtifact,
     PipelineReport,
-    ResolvedAction,
+    PlannedAction,
+    PlannedLocation,
+    PlannedOperation,
+    PreparationFingerprint,
+    PreparationFingerprintData,
+    PreparedReplacement,
+    Provenance,
+    RealizationConformanceViolation,
+    RealizationSelection,
+    RelationshipContract,
+    ReplacementBasis,
     ResolvedOperation,
+    ResourceAccountingDiscrepancy,
+    ResourceEstimate,
+    ResourceJudgment,
+    ResultObligation,
+    SemanticDefinition,
     SourceDocument,
     StageKind,
-    SystemChange,
+    StageRequiresPerformance,
+    UnboundLocationAnchor,
     ValueProduced,
 )
-from grimoire.replacement import replace_location
+from grimoire.planning import (
+    PlanningResult,
+    PlanningWorld,
+    plan_action,
+    plan_location,
+    plan_operation,
+)
+from grimoire.replacement import commit_replacement, prepare_replacement
 from grimoire.resolution import (
     CheckedForm,
-    ResolutionError,
     ResolvedActionForm,
+    ResolvedApplication,
     ResolvedExpressionForm,
     ResolvedForm,
     ResolvedUpdateForm,
@@ -36,400 +66,825 @@ from grimoire.resolution import (
     resolve_form,
 )
 from grimoire.runtime import (
+    ActionPerformance,
+    OperationEvaluation,
     appraise_action,
     evaluate_operation,
-    execute_admitted_action,
     form_action_proposal,
-    observe_execution,
+    perform_admitted_action,
+    unperformed_commitment,
 )
 from grimoire.syntax import ReaderError, parse_source
-from grimoire.world import ActionExecution, RuntimeWorld
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Reported:
-    """Read-only explanation of the branch that produced the report."""
-
-    branch: str
-    summary: str
-    requested_stage_explanation: str | None = None
+from grimoire.world import RuntimeWorld
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PipelineFailure:
-    """A front-half failure that never masquerades as an expression result."""
+    """An explained semantic stop retained as an ordinary report artifact."""
 
-    stage: StageKind
+    phase: StageKind
     reason: str
 
     def __post_init__(self) -> None:
-        if self.stage not in {StageKind.PARSED, StageKind.RESOLVED}:
-            raise ValueError("a front-half failure must belong to parsing or resolution")
         if not self.reason.strip():
-            raise ValueError("a front-half failure requires a reason")
+            raise ValueError("pipeline failure reason cannot be empty")
 
 
-class _Pipeline:
-    __slots__ = ("artifacts", "requested", "source", "world")
+@dataclass(slots=True)
+class _Working:
+    source: SourceDocument
+    world: RuntimeWorld
+    through: StageKind | None
+    artifacts: list[PipelineArtifact]
+    syntax: object | None = None
+    checked: CheckedForm | None = None
+    location_plan: PlanningResult[PlannedLocation] | None = None
+    operation_plan: PlanningResult[PlannedOperation] | None = None
+    action_plan: PlanningResult[PlannedAction] | None = None
+    operation_evaluation: OperationEvaluation | None = None
+    prepared_replacement: PreparedReplacement | None = None
+    proposal: ActionProposal | None = None
+    appraisal: AppraisalJudgment | None = None
+    fingerprint: PreparationFingerprint | None = None
+    stopped: bool = False
+    failed: bool = False
 
-    def __init__(
+    def add(
         self,
-        *,
-        source: SourceDocument,
-        world: RuntimeWorld,
-        requested: StageKind | None,
+        stage: StageKind,
+        record_type: str,
+        summary: str,
+        *records: object,
     ) -> None:
-        self.source = source
-        self.world = world
-        self.requested = requested
-        self.artifacts: list[PipelineArtifact] = []
-
-    def add(self, stage: StageKind, summary: str, *records: object) -> None:
-        record_type = ", ".join(dict.fromkeys(type(record).__name__ for record in records))
+        if self.stopped:
+            return
         self.artifacts.append(
             PipelineArtifact(
                 stage=stage,
-                record_type=record_type or "Explanation",
+                record_type=record_type,
                 summary=summary,
                 records=tuple(records),
             )
         )
+        if self.through is stage:
+            self.stopped = True
 
-    def stopped(self, stage: StageKind) -> PipelineReport | None:
-        return self.report() if self.requested is stage else None
+    def fail(self, stage: StageKind, reason: str) -> None:
+        self.add(stage, "PipelineFailure", reason, PipelineFailure(phase=stage, reason=reason))
+        self.failed = True
+        self.stopped = True
 
-    def report(self) -> PipelineReport:
+    def report(self, *, world_after: RuntimeWorld | None = None) -> PipelineReport:
         return PipelineReport(
             source=self.source,
             artifacts=tuple(self.artifacts),
-            world_after=self.world,
+            preparation_fingerprint=self.fingerprint,
+            world_after=self.world if world_after is None else world_after,
         )
 
-    def finish(
-        self, *, branch: str, summary: str, applicable: frozenset[StageKind]
-    ) -> PipelineReport:
-        explanation = None
-        completed = {artifact.stage for artifact in self.artifacts}
-        if (
-            self.requested is not None
-            and self.requested is not StageKind.REPORTED
-            and self.requested not in completed
-        ):
-            if self.requested not in applicable:
-                explanation = (
-                    f"stage {self.requested.value!r} is not applicable to the {branch} branch"
-                )
-            else:
-                explanation = (
-                    f"stage {self.requested.value!r} was not reached by this {branch} result"
-                )
-        self.add(
-            StageKind.REPORTED,
-            summary if explanation is None else f"{summary}; {explanation}",
-            Reported(
-                branch=branch,
-                summary=summary,
-                requested_stage_explanation=explanation,
-            ),
-        )
-        return self.report()
 
-
-_COMMON_STAGES = frozenset(
+_PERFORMANCE_STAGES = frozenset(
     {
-        StageKind.SOURCE,
-        StageKind.PARSED,
-        StageKind.RESOLVED,
-        StageKind.CHECKED,
-        StageKind.REPORTED,
+        StageKind.ACTION_EXECUTED,
+        StageKind.SYSTEM_OBSERVED,
+        StageKind.CONFORMANCE_CHECKED,
+        StageKind.LOCAL_COMMITMENT_DECIDED,
+        StageKind.WORLD_TRUST_UPDATED,
+        StageKind.LOCAL_REPLACED,
     }
 )
-_EXPRESSION_STAGES = _COMMON_STAGES | {StageKind.VALUE_EVALUATED}
-_UPDATE_STAGES = _EXPRESSION_STAGES | {
-    StageKind.LOCATION_VALIDATED,
-    StageKind.LOCAL_REPLACED,
-}
-_ACTION_STAGES = _COMMON_STAGES | {
-    StageKind.ACTION_PROPOSED,
-    StageKind.APPRAISED,
-    StageKind.ACTION_EXECUTED,
-    StageKind.SYSTEM_OBSERVED,
-}
-_ACTION_UPDATE_STAGES = _ACTION_STAGES | {
-    StageKind.LOCATION_VALIDATED,
-    StageKind.LOCAL_REPLACED,
-}
 
 
-def run_pipeline(
+def inspect_working(
     source: str,
-    world: object,
-    stop_after: str | StageKind | None = None,
+    world: RuntimeWorld,
+    through: str | StageKind | None = None,
 ) -> PipelineReport:
-    """Run one source form through its semantic branch and return all artifacts."""
+    """Perform non-committing analysis; even effect stages remain guarded."""
 
-    if not isinstance(world, RuntimeWorld):
-        raise TypeError("the pipeline requires a linked RuntimeWorld")
-    requested = _stage(stop_after)
-    document = SourceDocument(source_id="<workbench>", text=source)
-    run = _Pipeline(source=document, world=world, requested=requested)
-    run.add(StageKind.SOURCE, "source accepted", document)
-    stopped = run.stopped(StageKind.SOURCE)
-    if stopped is not None:
-        return stopped
-
-    try:
-        syntax = parse_source(document)
-    except ReaderError as error:
-        failure = PipelineFailure(stage=StageKind.PARSED, reason=str(error))
-        run.add(StageKind.PARSED, "source did not match the fixed V0 grammar", failure)
-        return run.finish(
-            branch="reader failure",
-            summary="no semantic branch was selected",
-            applicable=frozenset({StageKind.SOURCE, StageKind.PARSED, StageKind.REPORTED}),
-        )
-    run.add(StageKind.PARSED, "one V0 form parsed", syntax)
-    stopped = run.stopped(StageKind.PARSED)
-    if stopped is not None:
-        return stopped
-
-    try:
-        resolved = resolve_form(syntax, world)
-    except ResolutionError as error:
-        failure = PipelineFailure(stage=StageKind.RESOLVED, reason=str(error))
-        run.add(StageKind.RESOLVED, "typed resolution failed", failure)
-        return run.finish(
-            branch="resolution failure",
-            summary="the written form has no valid typed meaning in this context",
-            applicable=frozenset(
-                {StageKind.SOURCE, StageKind.PARSED, StageKind.RESOLVED, StageKind.REPORTED}
+    requested = _stage(through)
+    if requested in _PERFORMANCE_STAGES:
+        working = _prepare_safe(source, world, through=None, requirements=())
+        guard = StageRequiresPerformance(
+            requested_stage=requested,
+            explanation=(
+                f"stage {requested.value!r} requires explicit performance; "
+                "inspection left local and System state unchanged"
             ),
         )
-    run.add(StageKind.RESOLVED, "path resolved left to right with provenance", resolved)
-    stopped = run.stopped(StageKind.RESOLVED)
-    if stopped is not None:
-        return stopped
-
-    contract = check_resolved_form(resolved)
-    checked = CheckedForm(resolved=resolved, contract=contract)
-    run.add(StageKind.CHECKED, _check_summary(contract), checked)
-    stopped = run.stopped(StageKind.CHECKED)
-    if stopped is not None:
-        return stopped
-    if not contract.valid:
-        return run.finish(
-            branch=_branch_name(resolved),
-            summary="contract checking rejected the form before evaluation or execution",
-            applicable=_applicable_stages(resolved),
+        working.add(StageKind.REPORTED, "StageRequiresPerformance", guard.explanation, guard)
+        return working.report()
+    working = _prepare_safe(source, world, through=requested, requirements=())
+    if requested is None or requested is StageKind.REPORTED:
+        _report_artifact(working, "safe semantic analysis completed")
+    elif not working.stopped and not working.failed:
+        working.fail(
+            StageKind.REPORTED,
+            f"stage {requested.value!r} is inapplicable to this semantic branch",
         )
-
-    if isinstance(resolved, ResolvedExpressionForm):
-        return _run_expression(run, resolved)
-    if isinstance(resolved, ResolvedActionForm):
-        return _run_action(run, resolved, location=None)
-    if resolved.action_requested:
-        return _run_action(run, resolved, location=resolved.location)
-    return _run_update(run, resolved)
+    return working.report()
 
 
-def _run_expression(run: _Pipeline, resolved: ResolvedExpressionForm) -> PipelineReport:
-    target = cast(ResolvedOperation, resolved.application.target)
-    result = evaluate_operation(run.world, target, resolved.application.arguments)
-    run.add(StageKind.VALUE_EVALUATED, _expression_summary(result), result)
-    stopped = run.stopped(StageKind.VALUE_EVALUATED)
-    if stopped is not None:
-        return stopped
-    return run.finish(
-        branch="expression",
-        summary="the expression reported a value-space result without change",
-        applicable=_EXPRESSION_STAGES,
-    )
-
-
-def _run_update(run: _Pipeline, resolved: ResolvedUpdateForm) -> PipelineReport:
-    run.add(
-        StageKind.LOCATION_VALIDATED,
-        "the replaceable local target was validated before evaluation",
-        resolved.location,
-    )
-    stopped = run.stopped(StageKind.LOCATION_VALIDATED)
-    if stopped is not None:
-        return stopped
-
-    target = cast(ResolvedOperation, resolved.application.target)
-    result = evaluate_operation(run.world, target, resolved.application.arguments)
-    run.add(StageKind.VALUE_EVALUATED, _expression_summary(result), result)
-    stopped = run.stopped(StageKind.VALUE_EVALUATED)
-    if stopped is not None:
-        return stopped
-
-    if isinstance(result, ValueProduced):
-        replacement = replace_location(run.world.local_state, resolved.location, result.value)
-        if isinstance(replacement, Invalid):
-            run.add(StageKind.REPORTED, "local replacement was invalid", replacement)
-            return run.report()
-        state, change = replacement
-        run.world = run.world.with_local_state(state)
-        run.add(StageKind.LOCAL_REPLACED, "one immutable local path was replaced", change)
-        stopped = run.stopped(StageKind.LOCAL_REPLACED)
-        if stopped is not None:
-            return stopped
-        summary = "the pure result replaced exactly one local location"
-    else:
-        summary = "the expression produced no replaceable value; local state is unchanged"
-    return run.finish(branch="update", summary=summary, applicable=_UPDATE_STAGES)
-
-
-def _run_action(
-    run: _Pipeline,
-    resolved: ResolvedActionForm | ResolvedUpdateForm,
-    *,
-    location: object | None,
+def prepare_working(
+    source: str,
+    world: RuntimeWorld,
+    requirements: tuple[str, ...] = (),
 ) -> PipelineReport:
-    applicable = _ACTION_STAGES if location is None else _ACTION_UPDATE_STAGES
-    if isinstance(resolved, ResolvedUpdateForm):
-        run.add(
-            StageKind.LOCATION_VALIDATED,
-            "the local target was validated before proposing the action",
-            resolved.location,
-        )
-        stopped = run.stopped(StageKind.LOCATION_VALIDATED)
-        if stopped is not None:
-            return stopped
+    """Recompute current planning, replacement preparation, estimates, and appraisal."""
 
-    target = cast(ResolvedAction, resolved.application.target)
-    proposal = cast(
-        ActionProposal,
-        form_action_proposal(run.world, target, resolved.application.arguments),
-    )
-    run.add(StageKind.ACTION_PROPOSED, "complete action proposal formed", proposal)
-    stopped = run.stopped(StageKind.ACTION_PROPOSED)
-    if stopped is not None:
-        return stopped
-
-    judgment = appraise_action(run.world, proposal)
-    run.add(StageKind.APPRAISED, _appraisal_summary(judgment), judgment)
-    stopped = run.stopped(StageKind.APPRAISED)
-    if stopped is not None:
-        return stopped
-    if not isinstance(judgment, Admitted):
-        return run.finish(
-            branch="action update" if location is not None else "action",
-            summary="the action did not execute; both local and System state are unchanged",
-            applicable=applicable,
-        )
-
-    execution = cast(ActionExecution, execute_admitted_action(run.world, proposal, judgment))
-    run.add(StageKind.ACTION_EXECUTED, _execution_summary(execution.outcome), execution.outcome)
-    run.world = run.world.with_system_state(execution.system_state)
-    stopped = run.stopped(StageKind.ACTION_EXECUTED)
-    if stopped is not None:
-        return stopped
-
-    observed_world, outcome, change = observe_execution(run.world, execution)
-    run.world = observed_world
-    observation_records: tuple[SystemChange, ...] = () if change is None else (change,)
-    run.add(
-        StageKind.SYSTEM_OBSERVED,
-        "System observation recorded no change" if change is None else change.description,
-        *observation_records,
-    )
-    stopped = run.stopped(StageKind.SYSTEM_OBSERVED)
-    if stopped is not None:
-        return stopped
-
-    if isinstance(resolved, ResolvedUpdateForm):
-        local_change = _bind_action_value(run, resolved, outcome)
-        if local_change is not None:
-            stopped = run.stopped(StageKind.LOCAL_REPLACED)
-            if stopped is not None:
-                return stopped
-    return run.finish(
-        branch="action update" if location is not None else "action",
-        summary=_action_report_summary(outcome, change, location is not None),
-        applicable=applicable,
-    )
+    working = _prepare_safe(source, world, through=None, requirements=requirements)
+    _report_artifact(working, "current readiness account completed")
+    return working.report()
 
 
-def _bind_action_value(
-    run: _Pipeline,
-    resolved: ResolvedUpdateForm,
-    outcome: ExecutionOutcome,
-) -> LocalChange | None:
-    if not isinstance(outcome, ActionSucceeded) or outcome.reported_value is None:
-        return None
-    replacement = replace_location(
-        run.world.local_state,
-        resolved.location,
-        outcome.reported_value,
-    )
-    if isinstance(replacement, Invalid):
-        return None
-    state, change = replacement
-    run.world = run.world.with_local_state(state)
-    run.add(
-        StageKind.LOCAL_REPLACED,
-        "the successful reported value replaced the validated local target",
-        change,
-    )
-    return change
+def perform_working(
+    source: str,
+    world: RuntimeWorld,
+    requirements: tuple[str, ...] = (),
+) -> PipelineReport:
+    """Freshly prepare, then explicitly perform and complete the accounting tail."""
+
+    working = _prepare_safe(source, world, through=None, requirements=requirements)
+    if working.failed or working.checked is None:
+        _report_artifact(working, "performance was not ready")
+        return working.report()
+    resolved = working.checked.resolved
+    if isinstance(resolved, ResolvedExpressionForm):
+        _report_artifact(working, "pure expression required no performance")
+        return working.report()
+    if isinstance(resolved, ResolvedUpdateForm) and not resolved.action_requested:
+        return _perform_pure_update(working, resolved)
+    return _perform_action_branch(working, resolved)
 
 
-def _stage(stage: str | StageKind | None) -> StageKind | None:
-    if stage is None or stage == "all":
-        return None
-    if isinstance(stage, StageKind):
-        return stage
+def _prepare_safe(
+    source_text: str,
+    world: RuntimeWorld,
+    *,
+    through: StageKind | None,
+    requirements: tuple[str, ...],
+) -> _Working:
+    source = SourceDocument(source_id=_source_identifier(source_text), text=source_text)
+    working = _Working(source=source, world=world, through=through, artifacts=[])
+    working.add(StageKind.SOURCE, "SourceDocument", "source accepted", source)
+    if _halted(working):
+        return working
     try:
-        return StageKind(stage)
+        syntax = parse_source(source)
+    except ReaderError as error:
+        working.fail(StageKind.PARSED, str(error))
+        return working
+    working.syntax = syntax
+    working.add(StageKind.PARSED, type(syntax).__name__, "one V0 form parsed", syntax)
+    if _halted(working):
+        return working
+    try:
+        resolved = resolve_form(syntax, world)
     except ValueError as error:
-        raise ValueError(f"unknown pipeline stage: {stage!r}") from error
+        working.fail(StageKind.RESOLVED, str(error))
+        return working
+    working.add(
+        StageKind.RESOLVED,
+        type(resolved).__name__,
+        "semantic path resolved without selecting a realization",
+        resolved,
+    )
+    if _halted(working):
+        return working
+    check = check_resolved_form(resolved)
+    working.checked = CheckedForm(resolved=resolved, contract=check)
+    working.add(
+        StageKind.CHECKED,
+        "ContractCheck",
+        (
+            "contract checking succeeded"
+            if check.valid
+            else f"contract checking failed: {'; '.join(check.reasons)}"
+        ),
+        check,
+    )
+    if _halted(working):
+        return working
+    if not check.valid:
+        working.failed = True
+        working.stopped = True
+        return working
+
+    if isinstance(resolved, ResolvedUpdateForm):
+        working.location_plan = plan_location(
+            resolved.location,
+            cast(PlanningWorld, world),
+            caller_requirements=requirements,
+        )
+        location_records: tuple[object, ...] = (
+            *working.location_plan.selections,
+            *working.location_plan.obligation_judgments,
+            *working.location_plan.resource_estimates,
+            *working.location_plan.resource_judgments,
+        )
+        if working.location_plan.failure is not None:
+            location_records += (working.location_plan.failure,)
+        if working.location_plan.artifact is not None:
+            location_records += (working.location_plan.artifact,)
+        working.add(
+            StageKind.LOCATION_VALIDATED,
+            "LocationPlanning",
+            "local target was semantically validated and materialized",
+            *location_records,
+        )
+        if _halted(working):
+            return working
+        if working.location_plan.failure is not None:
+            working.failed = True
+            working.stopped = True
+            return working
+
+    application = _application(resolved)
+    if isinstance(application.target, ResolvedOperation):
+        operation_plan = plan_operation(
+            application.target,
+            application.arguments,
+            cast(PlanningWorld, world),
+            caller_requirements=requirements,
+        )
+        working.operation_plan = operation_plan
+        _add_planning(working, operation_plan)
+        if _halted(working) or operation_plan.failure is not None:
+            working.failed = operation_plan.failure is not None
+            working.stopped = working.stopped or working.failed
+            return working
+        operation = operation_plan.artifact
+        if operation is None:
+            raise AssertionError("successful operation planning lost its artifact")
+        evaluation = evaluate_operation(
+            operation=operation,
+            inputs=application.arguments,
+            world=world,
+            resource_estimates=_terminal_resource_estimates(
+                operation_plan.selected_resource_estimates,
+                operation.selection.selected_realization_id,
+            ),
+            planning_judgments=operation_plan.selected_obligation_judgments,
+        )
+        working.operation_evaluation = evaluation
+        working.add(
+            StageKind.VALUE_EVALUATED,
+            "OperationEvaluation",
+            "selected pure realization evaluated and its result was checked",
+            evaluation,
+            *((evaluation.result,) if evaluation.result is not None else ()),
+        )
+        if evaluation.violations:
+            working.failed = True
+        if _halted(working) or working.failed:
+            return working
+        if isinstance(resolved, ResolvedUpdateForm):
+            _prepare_local_replacement(
+                working,
+                result=operation.resolved.contract.relationship.result,
+                trace_provenance=operation.resolved.trace.steps[-1].provenance,
+            )
+        _finish_fingerprint(working)
+        return working
+
+    action_plan = plan_action(
+        application.target,
+        application.arguments,
+        cast(PlanningWorld, world),
+        caller_requirements=requirements,
+    )
+    working.action_plan = action_plan
+    _add_planning(working, action_plan)
+    if _halted(working) or action_plan.failure is not None:
+        working.failed = action_plan.failure is not None
+        working.stopped = working.stopped or working.failed
+        return working
+    action = action_plan.artifact
+    if action is None:
+        raise AssertionError("successful action planning lost its artifact")
+    if isinstance(resolved, ResolvedUpdateForm):
+        _prepare_local_replacement(
+            working,
+            result=action.resolved.contract.relationship.result,
+            trace_provenance=action.resolved.trace.steps[-1].provenance,
+        )
+        if _halted(working) or working.failed:
+            return working
+    proposal = form_action_proposal(
+        action=action,
+        inputs=application.arguments,
+        world=world,
+        resource_estimates=_terminal_resource_estimates(
+            action_plan.selected_resource_estimates,
+            action.selection.selected_realization_id,
+        ),
+        planning_judgments=action_plan.selected_obligation_judgments,
+    )
+    working.proposal = proposal
+    working.add(
+        StageKind.ACTION_PROPOSED,
+        "ActionProposal",
+        "an inspectable action proposal was formed",
+        proposal,
+    )
+    if _halted(working):
+        return working
+    appraisal = appraise_action(world, proposal)
+    working.appraisal = appraisal
+    working.add(
+        StageKind.APPRAISED,
+        type(appraisal).__name__,
+        "action appraisal completed without effects",
+        appraisal,
+    )
+    _finish_fingerprint(working)
+    return working
 
 
-def _branch_name(resolved: ResolvedForm) -> str:
-    if isinstance(resolved, ResolvedExpressionForm):
-        return "expression"
+def _add_planning(
+    working: _Working,
+    planning: PlanningResult[PlannedOperation]
+    | PlanningResult[PlannedAction]
+    | PlanningResult[PlannedLocation],
+) -> None:
+    records: tuple[object, ...] = (
+        *planning.selections,
+        *planning.obligation_judgments,
+    )
+    if planning.failure is not None:
+        records += (planning.failure,)
+    if planning.artifact is not None:
+        records += (planning.artifact,)
+    working.add(
+        StageKind.REALIZATION_PLANNED,
+        "RealizationPlanning",
+        "eligibility was filtered and one inspectable selection was recorded",
+        *records,
+    )
+    if _halted(working):
+        return
+    if planning.resource_estimates or planning.resource_judgments:
+        working.add(
+            StageKind.RESOURCE_ESTIMATED,
+            "ResourceEstimate",
+            "declared resource dimensions were estimated under System policy",
+            *planning.resource_estimates,
+            *planning.resource_judgments,
+        )
+
+
+def _prepare_local_replacement(
+    working: _Working,
+    *,
+    result: ResultObligation | None,
+    trace_provenance: tuple[Provenance, ...],
+) -> None:
+    if working.location_plan is None or working.location_plan.artifact is None:
+        working.fail(StageKind.REPLACEMENT_PREPARED, "a local target was not planned")
+        return
+    if result is None:
+        working.fail(StageKind.REPLACEMENT_PREPARED, "behavior has no result obligation")
+        return
+    location = working.location_plan.artifact
+    creating = isinstance(location.resolved.trace.anchor, UnboundLocationAnchor)
+    definition: SemanticDefinition | None = None
+    context_id: str | None = None
+    provenance: tuple[Provenance, ...] = ()
+    if creating:
+        value_definitions = {
+            case.value_definition for case in result.cases if case.value_definition is not None
+        }
+        if len(value_definitions) == 1:
+            definition = working.world.registry.get(next(iter(value_definitions)))
+        behavior = _behavior_contract(working)
+        context_id = behavior.result_context_id
+        provenance = trace_provenance
+    prepared = prepare_replacement(
+        location=location,
+        accepted_result=result,
+        state=working.world.local_state,
+        replacement_rule_id="grimoire.local.replace",
+        binding_definition=definition,
+        binding_context_id=context_id,
+        binding_provenance=provenance,
+    )
+    if isinstance(prepared, Invalid):
+        working.fail(StageKind.REPLACEMENT_PREPARED, prepared.reason)
+        return
+    working.prepared_replacement = prepared
+    working.add(
+        StageKind.REPLACEMENT_PREPARED,
+        "PreparedReplacement",
+        "local replacement was prepared against the current revision",
+        prepared,
+    )
+
+
+def _perform_pure_update(working: _Working, resolved: ResolvedUpdateForm) -> PipelineReport:
+    evaluation = working.operation_evaluation
+    prepared = working.prepared_replacement
+    if evaluation is None or prepared is None:
+        _report_artifact(working, "pure update was not ready")
+        return working.report()
+    source = evaluation.result or Invalid(reason="operation result was not admitted")
+    state, disposition = commit_replacement(
+        state=working.world.local_state,
+        prepared=prepared,
+        source=source,
+        violations=evaluation.violations,
+    )
+    world_after = working.world.with_local_state(state)
+    world_after = _install_created_root(world_after, prepared, disposition)
+    records: list[object] = [disposition]
+    if isinstance(evaluation.result, ValueProduced) and evaluation.result.derivation is not None:
+        records.append(ReplacementBasis(derivation=evaluation.result.derivation))
+    working.add(
+        StageKind.LOCAL_COMMITMENT_DECIDED,
+        type(disposition).__name__,
+        "local commitment received an explicit disposition",
+        *records,
+    )
+    if isinstance(disposition, CommitmentCommitted):
+        working.add(
+            StageKind.LOCAL_REPLACED,
+            "LocalChange",
+            "one immutable local structural path was replaced",
+            disposition.change,
+        )
+    _report_artifact(working, "pure update accounting completed", disposition)
+    return working.report(world_after=world_after)
+
+
+def _perform_action_branch(
+    working: _Working,
+    resolved: ResolvedActionForm | ResolvedUpdateForm,
+) -> PipelineReport:
+    proposal = working.proposal
+    appraisal = working.appraisal
+    if proposal is None or appraisal is None:
+        _report_artifact(working, "action was not ready")
+        return working.report()
+    if not isinstance(appraisal, Admitted):
+        action_report = ActionReport(
+            proposal=proposal,
+            appraisal=appraisal,
+            execution=None,
+            observation=None,
+            functional_outcome=None,
+            conformance_judgments=(),
+            resource_judgments=(),
+            commitment=unperformed_commitment(),
+        )
+        _report_artifact(working, "action was not admitted and caused no change", action_report)
+        return working.report()
+
+    performance = perform_admitted_action(
+        world=working.world,
+        proposal=proposal,
+        appraisal=appraisal,
+    )
+    working.add(
+        StageKind.ACTION_EXECUTED,
+        "ExecutionRecord",
+        "the selected adapter entered performance",
+        performance.execution,
+    )
+    working.add(
+        StageKind.SYSTEM_OBSERVED,
+        type(performance.observation).__name__,
+        "the observer established the best available account of reality",
+        performance.observation,
+    )
+    working.add(
+        StageKind.CONFORMANCE_CHECKED,
+        "RealizationConformance",
+        "result, effects, and resources were checked independently",
+        *performance.conformance_judgments,
+        *performance.resource_judgments,
+    )
+    disposition, world_after = _action_commitment(working, resolved, performance)
+    action_report = ActionReport(
+        proposal=proposal,
+        appraisal=appraisal,
+        execution=performance.execution,
+        observation=performance.observation,
+        functional_outcome=performance.functional_outcome,
+        conformance_judgments=performance.conformance_judgments,
+        resource_judgments=performance.resource_judgments,
+        commitment=disposition,
+        trust_conditions=performance.trust_conditions,
+        trust_changes=performance.trust_changes,
+    )
+    working.add(
+        StageKind.LOCAL_COMMITMENT_DECIDED,
+        type(disposition).__name__,
+        "local commitment was decided without rewriting the external outcome",
+        disposition,
+        *(
+            (ReplacementBasis(action_report=action_report),)
+            if isinstance(resolved, ResolvedUpdateForm)
+            else ()
+        ),
+    )
+    if performance.trust_changes:
+        working.add(
+            StageKind.WORLD_TRUST_UPDATED,
+            "WorldTrustChange",
+            "the nonconforming realization was explicitly disabled",
+            *performance.trust_changes,
+            *performance.trust_conditions,
+        )
+    if isinstance(disposition, CommitmentCommitted):
+        working.add(
+            StageKind.LOCAL_REPLACED,
+            "LocalChange",
+            "the successful reported value was committed locally",
+            disposition.change,
+        )
+    _report_artifact(working, "mandatory action accounting tail completed", action_report)
+    return working.report(world_after=world_after)
+
+
+def _action_commitment(
+    working: _Working,
+    resolved: ResolvedActionForm | ResolvedUpdateForm,
+    performance: ActionPerformance,
+) -> tuple[CommitmentDisposition, RuntimeWorld]:
+    world_after = performance.world_after
     if isinstance(resolved, ResolvedActionForm):
-        return "action"
-    return "action update" if resolved.action_requested else "update"
+        return CommitmentNotApplicable(reason="an action form has no local target"), world_after
+    prepared = working.prepared_replacement
+    if prepared is None:
+        return CommitmentNotApplicable(reason="no local replacement was prepared"), world_after
+    violations = tuple(
+        item
+        for item in performance.conformance_judgments
+        if isinstance(item, RealizationConformanceViolation)
+    )
+    if (
+        any(
+            isinstance(item, ResourceAccountingDiscrepancy)
+            for item in performance.resource_judgments
+        )
+        and not violations
+    ):
+        return (
+            CommitmentWithheld(reason="resource accounting did not conform"),
+            world_after,
+        )
+    if performance.reported_value is None:
+        if isinstance(performance.functional_outcome, (OperationalFailure, PartialCompletion)):
+            return (
+                CommitmentNotApplicable(
+                    reason="the declared execution outcome contains no successful value"
+                ),
+                world_after,
+            )
+        return (
+            CommitmentWithheld(reason="no established conforming successful value is available"),
+            world_after,
+        )
+    source = ActionSucceeded(
+        proposal_id=performance.functional_outcome.proposal_id,
+        reported_value=performance.reported_value,
+    )
+    state, disposition = commit_replacement(
+        state=world_after.local_state,
+        prepared=prepared,
+        source=source,
+        violations=violations,
+    )
+    world_after = world_after.with_local_state(state)
+    world_after = _install_created_root(world_after, prepared, disposition)
+    return disposition, world_after
 
 
-def _applicable_stages(resolved: ResolvedForm) -> frozenset[StageKind]:
-    if isinstance(resolved, ResolvedExpressionForm):
-        return _EXPRESSION_STAGES
-    if isinstance(resolved, ResolvedActionForm):
-        return _ACTION_STAGES
-    return _ACTION_UPDATE_STAGES if resolved.action_requested else _UPDATE_STAGES
+def _install_created_root(
+    world: RuntimeWorld,
+    prepared: PreparedReplacement,
+    disposition: CommitmentDisposition,
+) -> RuntimeWorld:
+    if not isinstance(disposition, CommitmentCommitted):
+        return world
+    if not isinstance(prepared.target.resolved.trace.anchor, UnboundLocationAnchor):
+        return world
+    definition = prepared.binding_definition
+    context_id = prepared.binding_context_id
+    if definition is None or context_id is None:
+        raise AssertionError("committed root creation lost semantic metadata")
+    return world.with_created_root(
+        name=prepared.target.resolved.path[0],
+        definition=definition,
+        context_id=context_id,
+        provenance=prepared.binding_provenance,
+    )
 
 
-def _check_summary(check: ContractCheck) -> str:
-    return "contract check admitted the typed form" if check.valid else "; ".join(check.reasons)
+def _finish_fingerprint(working: _Working) -> None:
+    if working.failed or working.stopped:
+        return
+    working.fingerprint = _fingerprint(working)
 
 
-def _expression_summary(result: ExpressionResult) -> str:
-    return {
-        "ValueProduced": "pure application produced a value",
-        "Absent": "pure application reported absence",
-        "Invalid": "pure application reported invalid input",
-    }[type(result).__name__]
+def _fingerprint(working: _Working) -> PreparationFingerprint:
+    resolved = working.checked.resolved if working.checked is not None else None
+    selections = _selections(working)
+    meanings: set[str] = set()
+    result: ResultObligation | None = None
+    expected_effects: tuple[str, ...] = ()
+    obligations: object = ()
+    if resolved is not None:
+        application = _application(resolved)
+        meanings.update(step.meaning_key.value for step in application.trace.steps)
+        anchor = application.trace.anchor
+        definition = getattr(anchor, "definition", None)
+        if isinstance(definition, SemanticDefinition):
+            meanings.add(definition.meaning_key.value)
+        contract = application.target.contract.relationship
+        obligations = contract
+        result = contract.result
+        expected_effects = tuple(sorted(item.effect.value for item in contract.effects))
+    judgments: tuple[object, ...] = (
+        *_planning_judgments(working),
+        *((working.appraisal,) if working.appraisal is not None else ()),
+    )
+    data = PreparationFingerprintData(
+        source_id=working.source.source_id,
+        source_text=working.source.text,
+        fixture_id=working.world.fixture_basis.identifier,
+        fixture_options_json=working.world.fixture_basis.options_json,
+        local_revision=working.world.local_state.revision,
+        system_revisions=(("world", working.world.system_revision),),
+        resolved_meanings=tuple(sorted(meanings)),
+        target_basis_json=_canonical_json(working.prepared_replacement),
+        selected_realization_ids=tuple(sorted(item.selected_realization_id for item in selections)),
+        caller_requirements=tuple(
+            sorted(
+                {
+                    requirement
+                    for selection in selections
+                    for requirement in selection.caller_requirements
+                }
+            )
+        ),
+        obligations_json=_canonical_json(obligations),
+        judgments_json=_canonical_json(judgments),
+        resource_estimates_json=_canonical_json(_planning_resource_estimates(working)),
+        resource_policy_json=_canonical_json(working.world.system_policy),
+        expected_effects=expected_effects,
+        result_cases_json=_canonical_json(() if result is None else result.cases),
+        replacement_rule_id=(
+            None
+            if working.prepared_replacement is None
+            else working.prepared_replacement.replacement_rule_id
+        ),
+    )
+    canonical = _canonical_json(data)
+    return PreparationFingerprint(
+        algorithm="sha256-canonical-json-v1",
+        digest=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        data=data,
+    )
 
 
-def _appraisal_summary(judgment: AppraisalJudgment) -> str:
-    return f"action appraisal returned {type(judgment).__name__}"
+def _source_identifier(source_text: str) -> str:
+    """Give every source body a deterministic identity without relying on a host path."""
+
+    digest = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+    return f"source:sha256:{digest}"
 
 
-def _execution_summary(outcome: ExecutionOutcome) -> str:
-    return f"action execution returned {type(outcome).__name__}"
+def _selections(working: _Working) -> tuple[RealizationSelection, ...]:
+    result: list[RealizationSelection] = []
+    for planning in (
+        working.location_plan,
+        working.operation_plan,
+        working.action_plan,
+    ):
+        if planning is not None:
+            result.extend(planning.selections)
+    return tuple(result)
 
 
-def _action_report_summary(
-    outcome: ExecutionOutcome,
-    change: SystemChange | None,
-    binds_local: bool,
-) -> str:
-    local = " and conditionally considered local binding" if binds_local else ""
-    observed = "with a System change" if change is not None else "without a System change"
-    return f"reported {type(outcome).__name__} {observed}{local}"
+def _planning_judgments(
+    working: _Working,
+) -> tuple[ObligationJudgment | ResourceJudgment, ...]:
+    result: list[ObligationJudgment | ResourceJudgment] = []
+    for planning in (
+        working.location_plan,
+        working.operation_plan,
+        working.action_plan,
+    ):
+        if planning is not None:
+            result.extend(planning.obligation_judgments)
+            result.extend(planning.resource_judgments)
+    return tuple(result)
 
 
-__all__ = ["PipelineFailure", "Reported", "run_pipeline"]
+def _planning_resource_estimates(working: _Working) -> tuple[ResourceEstimate, ...]:
+    result: list[ResourceEstimate] = []
+    for planning in (
+        working.location_plan,
+        working.operation_plan,
+        working.action_plan,
+    ):
+        if planning is not None:
+            result.extend(planning.resource_estimates)
+    return tuple(result)
+
+
+def _terminal_resource_estimates(
+    estimates: tuple[ResourceEstimate, ...],
+    selected_realization_id: str,
+) -> tuple[ResourceEstimate, ...]:
+    return tuple(
+        estimate for estimate in estimates if estimate.realization_id == selected_realization_id
+    )
+
+
+def _behavior_contract(working: _Working) -> RelationshipContract:
+    if working.operation_plan is not None and working.operation_plan.artifact is not None:
+        return working.operation_plan.artifact.resolved.contract.relationship
+    if working.action_plan is not None and working.action_plan.artifact is not None:
+        return working.action_plan.artifact.resolved.contract.relationship
+    raise AssertionError("replacement preparation has no behavior contract")
+
+
+def _application(resolved: ResolvedForm) -> ResolvedApplication:
+    return resolved.application
+
+
+def _halted(working: _Working) -> bool:
+    """Read mutable stop state between stage transitions."""
+
+    return working.stopped
+
+
+def _stage(value: str | StageKind | None) -> StageKind | None:
+    if value is None or isinstance(value, StageKind):
+        return value
+    normalized = value.strip().lower().replace("-", "_")
+    aliases = {
+        "parse": StageKind.PARSED,
+        "resolve": StageKind.RESOLVED,
+        "check": StageKind.CHECKED,
+        "evaluate": StageKind.VALUE_EVALUATED,
+        "appraise": StageKind.APPRAISED,
+        "execute": StageKind.ACTION_EXECUTED,
+        "observe": StageKind.SYSTEM_OBSERVED,
+        "commit": StageKind.LOCAL_COMMITMENT_DECIDED,
+        "report": StageKind.REPORTED,
+    }
+    try:
+        if normalized in aliases:
+            return aliases[normalized]
+        return StageKind(normalized)
+    except ValueError as error:
+        raise ValueError(f"unknown pipeline stage {value!r}") from error
+
+
+def _report_artifact(working: _Working, summary: str, *records: object) -> None:
+    if working.stopped and working.through is not StageKind.REPORTED:
+        return
+    if any(item.stage is StageKind.REPORTED for item in working.artifacts):
+        return
+    working.stopped = False
+    working.add(StageKind.REPORTED, "PipelineReport", summary, *records)
+
+
+def _canonical_json(value: object) -> str:
+    return json.dumps(
+        _project(value),
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def _project(value: object) -> object:
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, Enum):
+        return _project(value.value)
+    if is_dataclass(value) and not isinstance(value, type):
+        record: dict[str, object] = {"$record": type(value).__name__}
+        for item in fields(value):
+            if item.metadata.get("serialize", True):
+                record[item.name] = _project(getattr(value, item.name))
+        return record
+    if isinstance(value, tuple | list):
+        return [_project(item) for item in value]
+    if isinstance(value, frozenset | set):
+        items = [_project(item) for item in value]
+        return sorted(items, key=lambda item: json.dumps(item, sort_keys=True))
+    if isinstance(value, dict) and all(isinstance(key, str) for key in value):
+        return {key: _project(item) for key, item in sorted(value.items())}
+    raise TypeError(f"cannot fingerprint host value {type(value).__name__}")
+
+
+__all__ = [
+    "PipelineFailure",
+    "inspect_working",
+    "perform_working",
+    "prepare_working",
+]

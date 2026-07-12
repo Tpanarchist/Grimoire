@@ -50,26 +50,26 @@ def finalize_context(
                 provenance=provenance,
             )
 
+        contracts = {candidate.contract for candidate in candidates}
+        if len(contracts) != 1:
+            raise ModelInvariantError(
+                f"relationship {exposed_name} contributes incompatible contracts "
+                f"for meaning {keys[0]}"
+            )
+        contract = next(iter(contracts))
+
         merged.append(
             RelationshipCandidate(
                 exposed_name=exposed_name,
                 meaning_key=keys[0],
+                contract=contract,
                 provenance=provenance,
-                target_ids=tuple(
+                realization_ids=tuple(
                     sorted(
                         {
                             identifier
                             for candidate in candidates
-                            for identifier in candidate.target_ids
-                        }
-                    )
-                ),
-                contract_ids=tuple(
-                    sorted(
-                        {
-                            identifier
-                            for candidate in candidates
-                            for identifier in candidate.contract_ids
+                            for identifier in candidate.realization_ids
                         }
                     )
                 ),

@@ -8,16 +8,16 @@ from pathlib import Path
 
 from rich.console import Console
 
-from .boundary import ScenarioName, StageName
+from .boundary import REQUEST_KINDS, FixtureRequest, RequestKind, StageName
 from .workbench import (
-    PipelineRunner,
+    FixtureRegistry,
+    PipelineServices,
     Prompt,
-    WorldLoader,
-    default_pipeline_runner,
-    default_world_loader,
+    default_fixture_registry,
+    default_pipeline_services,
     execute_case_file,
     execute_source_file,
-    normalize_scenario,
+    load_fixture_options,
     normalize_stage,
     render_error,
     render_report,
@@ -26,16 +26,32 @@ from .workbench import (
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the small source-first CLI without defining language semantics."""
+    """Build the source-first CLI without defining language semantics."""
 
     parser = argparse.ArgumentParser(
         prog="grimoire",
-        description="Inspect and run one Grimoire V0 source form.",
+        description="Inspect, prepare, or explicitly perform one Grimoire V0 form.",
     )
-    parser.add_argument("source", nargs="?", type=Path, help="a UTF-8 .grim source file")
+    parser.add_argument(
+        "route",
+        nargs="?",
+        help="a UTF-8 .grim file, or one of: inspect, prepare, perform",
+    )
+    parser.add_argument("source", nargs="?", help="a UTF-8 .grim source file")
     parser.add_argument("--case", type=Path, help="a strict versioned JSON workbench case")
-    parser.add_argument("--scenario", help="canonical Messenger scenario")
-    parser.add_argument("--through", help="stop after a named pipeline stage; use 'all' for all")
+    parser.add_argument("--fixture", help="fixture registry name")
+    parser.add_argument(
+        "--fixture-options",
+        type=Path,
+        help="JSON object file interpreted by the selected fixture",
+    )
+    parser.add_argument("--through", help="non-committing analysis stage; use 'all' for all")
+    parser.add_argument(
+        "--planning-requirement",
+        action="append",
+        default=[],
+        help="named caller requirement (repeatable; used by prepare or perform)",
+    )
     parser.add_argument(
         "--no-color",
         action="store_true",
@@ -47,61 +63,98 @@ def build_parser() -> argparse.ArgumentParser:
 def main(
     argv: Sequence[str] | None = None,
     *,
-    runner: PipelineRunner = default_pipeline_runner,
-    world_loader: WorldLoader = default_world_loader,
+    services: PipelineServices = default_pipeline_services,
+    registry: FixtureRegistry | None = None,
     console: Console | None = None,
     prompt: Prompt | None = None,
 ) -> int:
-    """Run interactive, source-file, or JSON-case mode."""
+    """Run interactive, source-file, or strict case mode."""
 
     parser = build_parser()
     arguments = parser.parse_args(argv)
     active_console = console or Console(no_color=arguments.no_color)
 
-    if arguments.source is not None and arguments.case is not None:
-        parser.error("source and --case are mutually exclusive")
+    if arguments.case is not None and (arguments.route is not None or arguments.source is not None):
+        parser.error("a positional route and --case are mutually exclusive")
     if arguments.case is not None and (
-        arguments.scenario is not None or arguments.through is not None
+        arguments.fixture is not None
+        or arguments.fixture_options is not None
+        or arguments.through is not None
+        or arguments.planning_requirement
     ):
-        parser.error("--case owns its scenario and stop_after; do not override them")
+        parser.error("--case owns its fixture, request, through stage, and requirements")
+
+    request, source_path = _route(parser, arguments.route, arguments.source)
+    if request == "perform" and arguments.through is not None:
+        parser.error("perform cannot be combined with --through")
+    if arguments.planning_requirement and request not in {"prepare", "perform"}:
+        parser.error("--planning-requirement is only valid with prepare or perform")
 
     try:
-        scenario: ScenarioName = (
-            normalize_scenario(arguments.scenario) if arguments.scenario is not None else "success"
-        )
-        stop_after: StageName | None = (
+        active_registry = registry or default_fixture_registry()
+        through: StageName | None = (
             normalize_stage(arguments.through) if arguments.through is not None else None
         )
-
         if arguments.case is not None:
             execution = execute_case_file(
                 arguments.case,
-                runner=runner,
-                world_loader=world_loader,
+                services=services,
+                registry=active_registry,
             )
             render_report(execution.report_document, console=active_console)
             return 0
-        if arguments.source is not None:
+
+        options = (
+            load_fixture_options(arguments.fixture_options)
+            if arguments.fixture_options is not None
+            else {}
+        )
+        fixture_request = FixtureRequest(
+            fixture=arguments.fixture or active_registry.default_fixture,
+            fixture_options=options,
+        )
+        if source_path is not None:
             execution = execute_source_file(
-                arguments.source,
-                scenario=scenario,
-                stop_after=stop_after,
-                runner=runner,
-                world_loader=world_loader,
+                source_path,
+                fixture_request=fixture_request,
+                request=request,
+                through=through,
+                planning_requirements=tuple(arguments.planning_requirement),
+                services=services,
+                registry=active_registry,
             )
             render_report(execution.report_document, console=active_console)
             return 0
         return run_interactive(
-            runner=runner,
-            world_loader=world_loader,
+            services=services,
+            registry=active_registry,
             console=active_console,
             prompt=prompt,
-            scenario=scenario,
-            stop_after=stop_after,
+            fixture_request=fixture_request,
+            through=through,
         )
     except Exception as error:  # CLI boundary: deterministic diagnostics, no traceback.
         render_error(str(error), console=active_console)
         return 1
+
+
+def _route(
+    parser: argparse.ArgumentParser,
+    first: str | None,
+    second: str | None,
+) -> tuple[RequestKind, Path | None]:
+    if first is None:
+        return "open", None
+    if first in REQUEST_KINDS:
+        request: RequestKind = first
+        if request == "open":
+            parser.error("open is implicit; use grimoire FILE")
+        if second is None:
+            parser.error(f"{request} requires a source file")
+        return request, Path(second)
+    if second is not None:
+        parser.error(f"unknown command {first!r}; expected inspect, prepare, or perform")
+    return "open", Path(first)
 
 
 __all__ = ["build_parser", "main"]

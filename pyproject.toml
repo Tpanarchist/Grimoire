@@ -36,7 +36,7 @@ branch = true
 source = ["grimoire"]
 
 [tool.coverage.report]
-fail_under = 95
+fail_under = 100
 show_missing = true
 skip_covered = true
 
@@ -56,4 +56,3 @@ python_version = "3.13"
 strict = true
 warn_unreachable = true
 files = ["src", "tests"]
-

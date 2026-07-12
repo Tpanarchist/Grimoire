@@ -1,79 +1,46 @@
-# Grimoire V0 — Corrected Executable Semantic Workbench
+# Grimoire V0 — Semantic Boundary-Corrected Workbench
 
-This document is the provisional Python 3.13 implementation plan. Semantic law remains
-authoritative in `README.md`; this plan does not broaden Grimoire's language.
+This document describes the implemented CPython 3.13 host architecture. The semantic laws in
+[`README.md`](README.md) remain authoritative. V0 does not broaden the grammar, introduce modules,
+or claim that its Python records are Grimoire's eventual type system.
 
-Decision labels used below:
-
-- **Established semantic law** — authoritative in `README.md`.
-- **Implication derived from that law** — required for those laws to hold.
-- **Provisional Python implementation choice** — replaceable host machinery.
-- **Deferred language decision** — intentionally unresolved after V0.
-
-The host target is regular-GIL CPython 3.13.13, expressed as
+The host target is regular-GIL CPython 3.13 with
 `requires-python = ">=3.13,<3.14"`.
 
-## Milestones
+## Implemented semantic sequence
 
-1. Immutable records, semantic constructors, `MeaningKey`, coherent-context finalization,
-   and fixture-independent world construction.
-2. The fixed V0 parser and canonical printer.
-3. Typed path resolution, provenance traces, and contract checking.
-4. Pure expression application and explicit local replacement.
-5. Messenger appraisal, execution, observation, and conditional result binding.
-6. A source-first terminal workbench and complete conformance proof.
-
-No milestone expands the grammar.
-
-## Branched pipeline
-
-Every form shares the front half:
+Every form shares the context-free and semantic front half:
 
 ```text
 source → parse → resolve → check
 ```
 
-It then follows exactly one semantic branch:
+Resolution establishes meaning, provenance, the shared relationship contract, and available
+realization references. It does not choose or dispatch an implementation. Subsequent transitions
+are explicit:
 
 ```text
-expression → evaluate → report value
-update     → validate location → evaluate right side → replace → report local change
-action     → form proposal → appraise → execute if admitted → observe System → report
-update containing action
-           → validate local target → form proposal → appraise → execute if admitted
-           → observe System → bind reported value only on success → report
+meaning
+→ eligibility
+→ realization selection
+→ preparation
+→ appraisal (actions)
+→ performance (explicitly authorized actions/updates)
+→ observation
+→ conformance
+→ local commitment decision
+→ final account
 ```
 
-Explanation is a read-only projection over artifacts accumulated along the selected branch.
-Inapplicable stages are absent, never placeholder optionals. `StageKind` contains `SOURCE`,
-`PARSED`, `RESOLVED`, `CHECKED`, `LOCATION_VALIDATED`, `VALUE_EVALUATED`,
-`ACTION_PROPOSED`, `APPRAISED`, `ACTION_EXECUTED`, `SYSTEM_OBSERVED`, `LOCAL_REPLACED`,
-and `REPORTED`.
+Expressions evaluate without commitment. Pure updates prepare and commit one immutable local
+replacement only during `perform`. Actions form a proposal and are appraised without effects.
+Once admitted action performance begins, observation, conformance, resource accounting, trust
+updates, and the local commitment decision always complete; no stage can truncate that tail.
 
-## Record boundaries
+Explanation is a read-only projection over accumulated records. Inapplicable stages are absent.
+An attempted inspection of a performance-only stage produces `StageRequiresPerformance`.
 
-The initial record families are:
-
-| Family | Records |
-|---|---|
-| Source and syntax | `SourceDocument`, `SourcePosition`, `SourceSpan`, `Name`, `NameSyntax`, `IntegerSyntax`, `PathSyntax`, `ApplicationSyntax`, `ActionSyntax`, `UpdateSyntax`, `FormSyntax` |
-| Values and state | `LogicValue`, `IntegerValue`, `TextValue`, `ObjectValue`, `CollectionValue`, `MapValue`, `ReceiptValue`, `Binding`, `LocalState` |
-| Semantic identity | `MeaningKey`, `SemanticDefinition`, `DefinitionRegistry` |
-| Relationships and contexts | `RelationshipOrigin`, `Provenance`, `RelationshipCandidate`, `ContextDraft`, `CoherentContext`, `ContextConflict` |
-| Resolution | `ResolvedValue`, `ResolvedLocation`, `ResolvedOperation`, `ResolvedAction`, `ResolvedContext`, `ResolutionStep`, `ResolutionTrace` |
-| Contracts and cost | `ValueRequirement`, `ResultCase`, `Dependency`, `OperationContract`, `OperationImplementation`, `ActionContract`, `ContractCheck`, `CostExplanation` |
-| Expression results | `ValueProduced`, `Absent`, `Invalid` |
-| Appraisal judgments | `Admitted`, `Denied`, `Refused` |
-| Execution outcomes | `ActionSucceeded`, `OperationalFailure`, `PartialCompletion` |
-| Observed changes | `LocalChange`, `SystemChange` |
-| Action/System state | `ActingContext`, `ActionProposal`, `MessengerMode`, `MessengerState`, `Delivery` |
-| Pipeline and boundary | `PipelineReport`, `WorkbenchCaseDocument`, `WorkbenchReportDocument` |
-
-There is no universal `ResolvedTarget` and no universal `Outcome`. Trusted records use frozen,
-slotted, keyword-only dataclasses, enums, tuples, and frozensets. Pydantic is confined to strict,
-versioned import/export documents. Grimoire-owned constructors enforce all invariants.
-
-## Fixed V0 grammar
+## Fixed grammar
 
 ```text
 form        ::= update | action | application
@@ -87,97 +54,199 @@ identifier  ::= [A-Za-z_][A-Za-z0-9_]*
 ```
 
 One submission or UTF-8 `.grim` file contains one form. `do` is reserved and identifiers are
-case-sensitive. Pyparsing reads the context-free form and results are immediately converted to
-Grimoire records with exact spans. Unknown names parse and fail during typed resolution.
+case-sensitive. Integer syntax retains its exact source lexeme for evidence even though the
+canonical printer normalizes notation. Strings, signed numbers, Unicode identifiers, comments,
+nested calls, blocks, declarations, and multiple forms remain deferred.
 
-Strings, signed numbers, Unicode identifiers, comments, nested calls, blocks, multiple forms,
-and declarations are deferred.
+## Meaning, linking, and planning
 
-## Semantic identity and contexts
+`MeaningKey` establishes already-known semantic sameness. Temporary target IDs, Python identity,
+tuple order, and contract IDs do not.
 
-Relationships merge only after semantic identity has already been established. A Grimoire-owned
-constructor assigns an opaque `MeaningKey`; a `DefinitionRegistry` prevents reuse of one key for
-incompatible definitions. Context finalization applies exactly:
+Context finalization applies these laws:
 
-- same exposed name and same `MeaningKey`: merge sorted provenance;
-- same exposed name and different `MeaningKey`: return `ContextConflict`;
-- any unresolved conflict: do not produce a `CoherentContext`.
+- same exposed name, `MeaningKey`, and relationship contract: merge sorted provenance and
+  realization references;
+- same exposed name with different meanings: return `ContextConflict`;
+- same meaning with contract drift: reject linking;
+- an unresolved conflict never creates `CoherentContext`.
 
-Temporary target IDs, contract IDs, Python object identity, and Python equality do not define
-semantic equivalence. Future source-level declaration, proof, import, and alias syntax is deferred.
+All realizations contributed under one meaning must agree on the receiver, inputs, result space,
+result context, conditions, authority, effects, resource dependencies, guarantees, and abstract
+dependencies declared by the shared `RelationshipContract`.
 
-## Fixture-independent kernel
+Planning filters candidates using applicability evidence, current values, disabled trust state,
+required guarantees, declared resource estimates, System policy, and caller requirements. It
+produces one of:
 
-Canonical examples live beneath `fixtures/canonical_world` and package fixture builders, outside
-the semantic kernel. Every binding, relationship, contract, implementation, context, actor, and
-System is built through the same exported constructors used by an unrelated alternate fixture.
-The parser, finalizer, resolver, checker, evaluator, appraiser, and action protocol contain no
-branches for canonical names or examples.
+- `RealizationSelection`, containing the selected realization, every eligible alternative,
+  rejected alternatives with reasons, and the inspectable selection rule;
+- `NoApplicableRealization`;
+- `UnresolvedRealizationSelection` when multiple candidates remain without a rule.
 
-Deleting the canonical fixture must leave the kernel and alternate fixture functional.
+A sole candidate is selected automatically but still recorded. Ordering is used only to make
+reports deterministic. Operation dispatch is keyed by the recorded implementation ID; action
+execution and observation are keyed by adapter IDs.
 
-## Contracts and replacement
+Structural and context dots follow the same law. Resolution preserves the semantic path, then
+planning selects and materializes each step as `PlannedPathStep`. Nested locations are not read
+before their structural realizations have been selected.
 
-V0 demonstrates four contracts:
+## Provenance without annotated values
 
-| Contract | Result space | Cost evidence |
-|---|---|---|
-| `Collection.contains(value)` | Pure `LogicValue`; incompatible input is `Invalid` | At most collection-length comparisons |
-| `Integer.subtract(integer)` | Pure `IntegerValue`; receiver unchanged | Operand bit length |
-| `Map.at(text)` | A produced value or `Absent` | At most entry-count comparisons |
-| `Messenger.send(text)` | Denial, refusal, success, operational failure, or partial completion | Appraisal plus reported Messenger work |
+Values remain immutable, unannotated values, so equal values remain equal. Evidence belongs to
+semantic events:
 
-Contracts define meaning and result spaces; implementations separately provide executable behavior
-and explain cost. Dynamic map entries never participate in dotted resolution. A written action
-without `do`, or a pure operation prefixed by `do`, fails checking.
+- `ResolutionAnchor` records the root, definition, context, and binding provenance;
+- `ResolutionStep` records each dot's meaning, shared contract, candidates, and provenance;
+- `ResolvedInput` records a named binding trace or exact literal span and lexeme;
+- `OperationInvocation` records inputs, judgments, selection, estimates, and cost;
+- `ValueDerivation` records the declared result case and producing invocation;
+- `ActionReport` records proposal, appraisal, execution boundary, observation, functional outcome,
+  conformance, resources, commitment, and trust;
+- `ReplacementBasis` records the derivation or action report justifying a local replacement.
 
-Update targets resolve and validate as `ResolvedLocation` before their right sides run. Root targets
-may create bindings; nested targets must traverse existing structure. Successful replacement
-rebuilds only the affected immutable structural path. Invalid evaluation, denial, refusal,
-operational failure, or a missing reported action value leaves local state unchanged.
+Tagged JSON projections add `$record` discriminators. The provenance workbench view exposes
+anchors, path steps, input origins, realization selection, and derivation.
 
-## Deterministic Messenger fixture
+## Structured contracts and results
 
-| Scenario | Appraisal/execution | System change | Local receipt |
-|---|---|---|---|
-| `success` | admitted and succeeds | append complete delivery and create `receipt-0001` | bound |
-| `denied` | authority evidence absent | none | unchanged |
-| `refused` | non-empty message condition fails | none | unchanged |
-| `failed` | failure before recording delivery | none | unchanged |
-| `partial` | record incomplete delivery, then fail to report a receipt | preserved and reported | unchanged |
+Contracts are serializable semantic claims and contain no Python callables. Their obligations are
+identified by `MeaningKey` and cover inputs, results, conditions, authority, effects, resources,
+and guarantees. Realizations reference named applicability rules, evaluators, estimators,
+classifiers, executors, and observers. Registered host rules return explicit evidence.
 
-The local action-update target is validated before appraisal. Judgment, execution outcome,
-`SystemChange`, and `LocalChange` remain separate artifacts; binding follows only
-`ActionSucceeded`.
+Every `ObligationJudgment` contains the obligation, rule, evidence, conclusion, applicable policy,
+and unknown facts. System policy owns authority interpretation, resource limits, required
+guarantees, disabled realizations, and selection preferences.
 
-## Workbench and dependencies
+`ResultKind` is closed over value, absence, invalid input, action success, operational failure, and
+partial completion. Result classifiers make a claim, then the kernel post-validates the result
+family, value kind/definition, proposal identity, effects, and resource dimensions. Host output
+that cannot conform becomes `RealizationConformanceViolation`; it is never rewritten as `Invalid`
+or `OperationalFailure`.
 
-`grimoire` starts the prompt, `grimoire path.grim` runs a source file, and
-`grimoire --case path.json` imports a strict versioned case. Commands are `:load`, `:scenario`,
-`:through`, `:show`, `:state`, `:export`, `:reset`, and `:quit`. Interactive, source-file, and case
-routes call the same pipeline.
+`ReportedOccurrence` retains only safe boundary evidence: qualified host type, canonical stable
+serialization when available, serialization status, realization ID, and proposal ID. Arbitrary
+live Python objects never enter reports or local state.
+
+## Performance, observation, and trust
+
+Execution adapters and observers are separate. An internal `HostActionExecution` may carry an
+ephemeral resulting-state hint, but only the observer establishes semantic evidence. Observation
+has an explicit result space:
+
+- `ObservationEstablished`;
+- `ObservationPartial`;
+- `ObservationUnavailable`;
+- `ObservationContradictory`.
+
+Observer failure never means “no System change.” Incomplete observation yields
+`OutcomeUncertain`, withholds local commitment, and creates an unresolved trust condition.
+
+Resource dependencies belong to contracts, estimates and measurements to realizations, and limits
+to System policy. Estimates, observations, limit judgments, and accounting discrepancies remain
+separate records. Budget excess is a `Refused` appraisal, not an absent realization.
+
+After post-effect conformance failure, V0:
+
+1. advances to the best observed System state;
+2. preserves the functional outcome and safe reported occurrence;
+3. withholds local commitment;
+4. emits `WorldTrustCondition` and `WorldTrustChange`;
+5. disables the offending realization pending reconciliation;
+6. allows unrelated pure reasoning;
+7. requires a fresh fixture rebuild/reset before affected performance resumes.
+
+V0 adds no rollback, compensation, or distributed recovery semantics.
+
+## Replacement and interference
+
+`PreparedReplacement` is created before action appraisal/performance. It records the planned
+target, expected value kind/definition, accepted result obligation, replacement rule, local
+revision basis, and—when creating a root—the binding definition, context, and provenance.
+
+Commitment returns exactly one disposition:
+
+- `CommitmentCommitted` with `LocalChange`;
+- `CommitmentAlreadySatisfied` without a change;
+- `CommitmentNotApplicable` when no declared successful value exists;
+- `CommitmentWithheld` after conformance or observation uncertainty;
+- `CommitmentInvalidated` after local interference, retaining the prepared target and reported
+  value as unresolved evidence.
+
+External success is never rewritten because local commitment failed. Root creation installs value,
+definition, semantic context, and provenance together so the new binding remains resolvable.
+
+## Generic fixtures
+
+The kernel and workbench use only:
+
+```text
+FixtureRequest
+- fixture
+- fixture_options
+```
+
+The registry chooses its default without generic code naming a domain. Each fixture validates its
+own options. The canonical action fixture owns all endpoint state, delivery, fault injection, and
+receipt records; receipts are ordinary fixture-defined `ObjectValue`s. An unrelated alternate
+fixture exercises the same public constructors and pure planning/evaluation path.
+
+Repository case documents use `grimoire.workbench.case.v1`; reports use
+`grimoire.workbench.report.v1`. Old scenario documents are rejected with an explicit version
+error. No compatibility path is retained.
+
+## Workbench surface
+
+The public transitions are:
+
+```python
+inspect_working(source, world, through=None)
+prepare_working(source, world, requirements=())
+perform_working(source, world, requirements=())
+```
+
+CLI routes are:
+
+```text
+grimoire FILE.grim          # open through checking; no effects
+grimoire inspect FILE.grim  # complete safe inspection
+grimoire prepare FILE.grim  # prepare/appraise; no effects
+grimoire perform FILE.grim  # fresh preparation + mandatory accounting tail
+grimoire --case FILE.json
+```
+
+Interactive commands are `:load`, `:fixture`, `:configure`, `:through`, `:inspect`, `:prepare`,
+`:perform`, `:show`, `:state`, `:export`, `:reset`, and `:quit`. `:prepare` and `:perform` accept
+the same optional planning-requirement names.
+
+Interactive `:perform` always recomputes preparation. If its semantic fingerprint differs from the
+last displayed preparation, the first command only displays the new account; a second unchanged
+command with the same requirements authorizes performance. Requirement-aware partial preparation
+is rejected because only a complete preparation can produce an authorization fingerprint. The
+session stores reports and a canonical fingerprint, never an executable prepared token. Direct
+CLI `perform` is the explicit one-shot authorization.
+
+Fingerprints use a deterministic tagged, sorted, compact JSON projection of content-addressed
+source identity and text, fixture and options, local/System revisions, meanings, target basis,
+selected realization IDs, caller requirements, obligations, judgments, estimates, policy,
+expected effects, result cases, and replacement rule. Python object identity and ordinary
+`repr()` are excluded.
+
+## Dependencies and verification
 
 Runtime dependencies are bounded Pyparsing 3.3, Pydantic 2.13, Rich 15, and prompt-toolkit 3.0.
-Development dependencies are pytest 9, Hypothesis 6, coverage 7, Ruff 0.15, and mypy 2.2. Ruff is
-the sole formatter/linter and mypy the sole blocking type checker. Other packages considered in the
-earlier inventory remain deferred candidates rather than dependencies. In particular, V0 excludes
-Typer, attrs, Pyrefly, `ty`, Nox, NetworkX, SymPy, AnyIO, structlog, alternate serializers,
-profilers, native compilation, documentation generators, and AI/agent packages. They may be
-reconsidered only when a later semantic or measured host requirement selects them.
+Development uses pytest 9, Hypothesis 6, coverage 7, Ruff 0.15, and mypy 2.2. Ruff is the sole
+formatter/linter and mypy the blocking type checker. Broader libraries from the earlier inventory
+remain deferred until a measured semantic requirement selects them.
 
-## Conformance
-
-Milestone 1 proves constructor invariants, deep immutability, `MeaningKey` registration and merge
-laws, record-family separation, fixture parity, and the absence of canonical vocabulary in kernel
-modules. Full V0 adds property tests for parse/render/parse stability, formatting idempotence,
-explicit-left-fold resolution, context-order independence, and evaluator immutability.
-
-Branch tests prove that expressions never appraise or execute, pure updates never appraise or
-execute, actions never replace local state, and action-containing updates bind only successful
-reported values. Messenger tests cover all five scenarios with separate assertions for appraisal,
-execution, System observation, and local change. Semantic core modules require 100% branch coverage
-and the project requires at least 95% overall. Acceptance ends with `uv build` and a fresh CPython
-3.13 wheel smoke test.
+Verification covers constructor invariants, context order independence, parse/render/parse
+stability, exact source evidence, typed semantic resolution, order-independent planning, every
+selection result, immutable evaluation/replacement, all appraisal and observation result spaces,
+safe host output, conformance faults, explicit trust disabling, interference, reset recovery,
+fixture independence, route safety, deterministic fingerprints, and architectural vocabulary
+scans.
 
 Passing V0 does not approve broader syntax, modules, roles, external I/O, concurrency,
-transactions, optimization, or a production runtime.
+transactions, optimization, reconciliation, or a production runtime.

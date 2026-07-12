@@ -1,113 +1,163 @@
-"""Validated JSON boundaries for the Grimoire V0 workbench.
-
-Only data entering or leaving the workbench is represented with Pydantic.  The
-semantic kernel owns its own immutable records; this module deliberately knows
-nothing about their concrete classes.
-"""
+"""Strict imported and exported documents for the V0 workbench."""
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping, Sequence, Set
-from dataclasses import fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
-CASE_SCHEMA_VERSION: Literal["grimoire.workbench.case.v0"] = "grimoire.workbench.case.v0"
-REPORT_SCHEMA_VERSION: Literal["grimoire.workbench.report.v0"] = "grimoire.workbench.report.v0"
+CASE_SCHEMA_VERSION: Literal["grimoire.workbench.case.v1"] = "grimoire.workbench.case.v1"
+REPORT_SCHEMA_VERSION: Literal["grimoire.workbench.report.v1"] = "grimoire.workbench.report.v1"
 
-type ScenarioName = Literal["success", "denied", "refused", "failed", "partial"]
+type RequestKind = Literal["open", "inspect", "prepare", "perform"]
 type StageName = Literal[
     "source",
     "parsed",
     "resolved",
     "checked",
+    "realization_planned",
     "location_validated",
+    "replacement_prepared",
+    "resource_estimated",
     "value_evaluated",
     "action_proposed",
     "appraised",
     "action_executed",
     "system_observed",
+    "conformance_checked",
+    "local_commitment_decided",
+    "world_trust_updated",
     "local_replaced",
     "reported",
 ]
 
-SCENARIO_NAMES: tuple[ScenarioName, ...] = (
-    "success",
-    "denied",
-    "refused",
-    "failed",
-    "partial",
-)
+REQUEST_KINDS: tuple[RequestKind, ...] = ("open", "inspect", "prepare", "perform")
 STAGE_NAMES: tuple[StageName, ...] = (
     "source",
     "parsed",
     "resolved",
     "checked",
+    "realization_planned",
     "location_validated",
+    "replacement_prepared",
+    "resource_estimated",
     "value_evaluated",
     "action_proposed",
     "appraised",
     "action_executed",
     "system_observed",
+    "conformance_checked",
+    "local_commitment_decided",
+    "world_trust_updated",
     "local_replaced",
     "reported",
 )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FixtureRequest:
+    """Trusted request passed opaquely from the workbench to a fixture loader."""
+
+    fixture: str
+    fixture_options: Mapping[str, object]
+
+    def __post_init__(self) -> None:
+        fixture = self.fixture.strip()
+        if not fixture or "\x00" in fixture:
+            raise ValueError("fixture must be a non-empty name without NUL characters")
+        object.__setattr__(self, "fixture", fixture)
+        object.__setattr__(
+            self,
+            "fixture_options",
+            cast(Mapping[str, object], _freeze_json(dict(self.fixture_options))),
+        )
+
+
 class WorkbenchCaseDocument(BaseModel):
-    """A strict, versioned request entering the workbench."""
+    """A strict, independently versioned request entering the workbench."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    schema_version: Literal["grimoire.workbench.case.v0"]
+    schema_version: Literal["grimoire.workbench.case.v1"]
     source: str = Field(min_length=1)
-    scenario: ScenarioName = "success"
-    stop_after: StageName | None = None
+    fixture: str = Field(min_length=1)
+    fixture_options: dict[str, JsonValue] = Field(default_factory=dict)
+    request: RequestKind = "open"
+    through: StageName | None = None
+    planning_requirements: tuple[str, ...] = ()
 
-    @field_validator("source")
+    @field_validator("source", "fixture")
     @classmethod
-    def source_must_not_contain_nul(cls, value: str) -> str:
-        """Reject text that cannot be a portable UTF-8 source document."""
+    def text_must_not_contain_nul(cls, value: str) -> str:
+        """Reject text that cannot be transported as a portable document."""
 
         if "\x00" in value:
-            raise ValueError("source must not contain NUL characters")
+            raise ValueError("value must not contain NUL characters")
         return value
+
+    @field_validator("planning_requirements")
+    @classmethod
+    def requirements_must_be_named(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        """Require stable, non-empty host boundary names."""
+
+        if any(not item.strip() or "\x00" in item for item in value):
+            raise ValueError("planning requirements must be non-empty names without NUL")
+        if len(set(value)) != len(value):
+            raise ValueError("planning requirements must not contain duplicates")
+        return value
+
+    @model_validator(mode="after")
+    def performance_cannot_stop_early(self) -> WorkbenchCaseDocument:
+        """Early stopping is analysis and never authorizes effects."""
+
+        if self.request == "perform" and self.through is not None:
+            raise ValueError("perform requests cannot specify through")
+        if self.request not in {"prepare", "perform"} and self.planning_requirements:
+            raise ValueError("planning requirements are only valid for prepare or perform requests")
+        if self.request == "prepare" and self.through is not None and self.planning_requirements:
+            raise ValueError(
+                "a requirement-aware preparation cannot specify through; "
+                "full preparation is required for an authorization fingerprint"
+            )
+        return self
+
+    def fixture_request(self) -> FixtureRequest:
+        """Create the immutable request consumed by a fixture registry."""
+
+        return FixtureRequest(fixture=self.fixture, fixture_options=self.fixture_options)
 
 
 class WorkbenchReportDocument(BaseModel):
-    """A strict, versioned projection of a completed pipeline run.
-
-    ``artifacts`` carries the complete machine-readable pipeline report.  The
-    remaining fields are stable, high-value indexes that consumers can inspect
-    without knowing the kernel's current record layout.
-    """
+    """A strict projection of one analysis or performance report."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    schema_version: Literal["grimoire.workbench.report.v0"]
+    schema_version: Literal["grimoire.workbench.report.v1"]
     source: str = Field(min_length=1)
-    scenario: ScenarioName
-    stop_after: StageName | None
+    fixture: str = Field(min_length=1)
+    fixture_options: dict[str, JsonValue]
+    request: RequestKind
+    through: StageName | None
+    planning_requirements: tuple[str, ...]
     completed_stages: tuple[StageName, ...]
+    preparation_fingerprint: JsonValue | None = None
     outcome: JsonValue | None = None
     local_changes: tuple[JsonValue, ...] = ()
     system_changes: tuple[JsonValue, ...] = ()
-    cost_dependencies: tuple[JsonValue, ...] = ()
+    conformance_judgments: tuple[JsonValue, ...] = ()
+    resource_accounting: tuple[JsonValue, ...] = ()
     artifacts: dict[str, JsonValue]
 
 
 def to_json_value(value: object) -> JsonValue:
-    """Convert a trusted record tree into deterministic JSON-compatible data.
-
-    Conversion is explicit and intentionally refuses arbitrary Python objects.
-    Kernel reports should be dataclasses, enums, mappings, or immutable
-    collections.  Refusing unknown objects keeps a host implementation detail
-    from silently becoming part of the serialized interface.
-    """
+    """Convert a trusted record tree into deterministic tagged JSON data."""
 
     if value is None or isinstance(value, (str, bool, int)):
         return value
@@ -122,11 +172,11 @@ def to_json_value(value: object) -> JsonValue:
     if isinstance(value, BaseModel):
         return cast(JsonValue, value.model_dump(mode="json", exclude_none=True))
     if is_dataclass(value) and not isinstance(value, type):
-        return {
-            field.name: to_json_value(getattr(value, field.name))
-            for field in fields(value)
-            if field.metadata.get("serialize", True)
-        }
+        result: dict[str, JsonValue] = {"$record": type(value).__name__}
+        for field in fields(value):
+            if field.metadata.get("serialize", True):
+                result[field.name] = to_json_value(getattr(value, field.name))
+        return result
     if isinstance(value, Mapping):
         converted: dict[str, JsonValue] = {}
         for key, item in value.items():
@@ -148,23 +198,37 @@ def report_json(document: WorkbenchReportDocument, *, indent: int | None = 2) ->
     return document.model_dump_json(indent=indent, exclude_none=True)
 
 
-def _stable_json_sort_key(value: JsonValue) -> str:
-    """Return a deterministic, dependency-free ordering key for set members."""
+def _freeze_json(value: object) -> object:
+    if isinstance(value, Mapping):
+        frozen = {key: _freeze_json(item) for key, item in value.items()}
+        if any(not isinstance(key, str) for key in frozen):
+            raise TypeError("fixture option mappings require string keys")
+        return MappingProxyType(frozen)
+    if isinstance(value, list | tuple):
+        return tuple(_freeze_json(item) for item in value)
+    if value is None or isinstance(value, str | bool | int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    raise TypeError("fixture options must contain JSON-compatible values")
 
-    if isinstance(value, dict):
-        pairs = ((key, _stable_json_sort_key(item)) for key, item in sorted(value.items()))
-        return repr(tuple(pairs))
-    if isinstance(value, list):
-        return repr(tuple(_stable_json_sort_key(item) for item in value))
-    return repr(value)
+
+def _stable_json_sort_key(value: JsonValue) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
 
 
 __all__ = [
     "CASE_SCHEMA_VERSION",
     "REPORT_SCHEMA_VERSION",
-    "SCENARIO_NAMES",
+    "REQUEST_KINDS",
     "STAGE_NAMES",
-    "ScenarioName",
+    "FixtureRequest",
+    "RequestKind",
     "StageName",
     "WorkbenchCaseDocument",
     "WorkbenchReportDocument",

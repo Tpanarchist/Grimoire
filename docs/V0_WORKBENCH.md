@@ -1,8 +1,8 @@
 # Grimoire V0 Workbench
 
-The V0 package is an executable semantic workbench for the fixed grammar and laws in
-[`README.md`](../README.md). It targets regular-GIL CPython 3.13 and keeps canonical behavior in
-ordinary fixtures rather than in the parser, resolver, evaluator, or appraiser.
+The package is an executable workbench for the fixed grammar and semantic laws in
+[`README.md`](../README.md). It targets regular-GIL CPython 3.13 and keeps demonstration behavior
+in removable fixtures.
 
 ## Set up
 
@@ -11,34 +11,61 @@ uv sync --python 3.13
 uv run grimoire
 ```
 
-The interactive commands are:
+Interactive commands:
 
 ```text
 :load PATH.grim
-:scenario success|denied|refused|failed|partial
+:fixture NAME
+:configure JSON | @PATH.json
 :through STAGE|all
-:show all|syntax|resolutions|provenance|contracts|judgments|outcomes|changes|results|cost
+:inspect
+:prepare [REQUIREMENT ...]
+:perform [REQUIREMENT ...]
+:show all|syntax|resolution|provenance|contracts|judgments|outcomes|changes|results|resources
 :state
 :export PATH.json
 :reset
 :quit
 ```
 
-`:through` stops after a reachable stage. If the requested stage does not apply to the selected
-branch, the completed report explains that fact and does not manufacture an empty stage artifact.
+`:through` is always non-committing. Asking it to reach execution, observation, or local
+commitment returns `StageRequiresPerformance`. Interactive `:perform` recomputes preparation; a
+changed preparation must be displayed once and repeated unchanged before it is authorized.
 
-## Run source and cases
+## Source and case routes
 
 ```powershell
 uv run grimoire fixtures/canonical_world/contains.grim
-uv run grimoire fixtures/canonical_world/subtract.grim
-uv run grimoire fixtures/canonical_world/map_at.grim
-uv run grimoire fixtures/canonical_world/send.grim --scenario partial
+uv run grimoire inspect fixtures/canonical_world/contains.grim
+uv run grimoire prepare fixtures/canonical_world/send.grim
+uv run grimoire prepare fixtures/canonical_world/send.grim --planning-requirement audited
+uv run grimoire perform fixtures/canonical_world/send.grim
 uv run grimoire --case fixtures/canonical_world/success.case.json
 ```
 
-All three routes—interactive source, `.grim` files, and strict JSON cases—call the same
-`run_pipeline` function.
+Opening `grimoire FILE.grim` stops after checking and never performs effects. `perform` always runs
+the mandatory execution → observation → conformance → commitment → trust accounting tail.
+
+Strict JSON cases use `grimoire.workbench.case.v1`:
+
+```json
+{
+  "schema_version": "grimoire.workbench.case.v1",
+  "source": "receipt <- do messenger.send(message)",
+  "fixture": "canonical_messenger",
+  "fixture_options": {
+    "actor_authority": ["deliver"],
+    "message": "hello",
+    "fault": "none",
+    "resource_limits": {"delivery_work": 10}
+  },
+  "request": "perform",
+  "through": null,
+  "planning_requirements": []
+}
+```
+
+`through` is invalid when `request` is `perform`.
 
 ## Demonstrated forms
 
@@ -49,26 +76,40 @@ record.at(key)
 receipt <- do messenger.send(message)
 ```
 
-The unrelated alternate fixture demonstrates the same kernel without canonical names:
+The unrelated alternate fixture uses the same generic registry and semantic transitions:
 
 ```python
-from grimoire.fixtures import load_alternate_world
-from grimoire.pipeline import run_pipeline
+from grimoire.boundary import FixtureRequest
+from grimoire.fixtures import fixture_registry
+from grimoire.pipeline import inspect_working
 
-report = run_pipeline("garden.samples.measure(marker)", load_alternate_world())
+world = fixture_registry().load(
+    FixtureRequest(
+        fixture="alternate",
+        fixture_options={"samples": [2, 3, 2], "marker": 2},
+    )
+)
+report = inspect_working("garden.samples.measure(marker)", world)
 ```
 
 ## Quality gates
 
 ```powershell
-uv run ruff format --check src tests
-uv run ruff check src tests
-uv run mypy src tests
-uv run coverage run -m pytest
+uv run ruff format --check .
+uv run ruff check .
+uv run mypy
+uv run coverage erase
+uv run coverage run --branch -m pytest
 uv run coverage report
 uv build
 ```
 
-The conformance suite covers parser round trips, formatting idempotence, context-order
-independence, explicit left-fold resolution, immutable evaluation and replacement, branch-stage
-separation, fixture independence, all five Messenger scenarios, and route equivalence.
+The suite covers source evidence, meaning identity, context linking, typed resolution, explicit
+realization planning, structured obligations, result/effect/resource conformance, immutable local
+commitment, incomplete observation, safe host occurrences, visible trust disabling, deterministic
+fingerprints, generic fixture loading, route equivalence, and all canonical causal outcomes. The
+configured gate requires 100% statement and branch coverage.
+
+Preparation fingerprints use a content-addressed source identifier and include caller planning
+requirements and resource estimates, so materially different preparations cannot compare equal.
+A requirement-aware preparation must be complete; it cannot be combined with `through`.

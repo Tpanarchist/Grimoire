@@ -1,6 +1,14 @@
 {
-  "schema_version": "grimoire.workbench.case.v0",
+  "schema_version": "grimoire.workbench.case.v1",
   "source": "receipt <- do messenger.send(message)",
-  "scenario": "success",
-  "stop_after": null
+  "fixture": "canonical_messenger",
+  "fixture_options": {
+    "actor_authority": ["deliver"],
+    "message": "hello",
+    "fault": "none",
+    "resource_limits": {"delivery_work": 10}
+  },
+  "request": "perform",
+  "through": null,
+  "planning_requirements": []
 }
